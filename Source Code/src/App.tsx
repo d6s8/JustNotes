@@ -1741,7 +1741,7 @@ function togglePinned(id: number) {
                           ? "Latest version is already installed!"
                           : updateStatus === "error"
                             ? "Couldn't check for updates :("
-                            : "Version 0.1.0"}
+                            : "Version 0.2.0"}
                   </span>
                 </div>
 
