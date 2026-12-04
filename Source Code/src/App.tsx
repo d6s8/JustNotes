@@ -1,4 +1,14 @@
 import { useEffect, useRef, useState } from "react";
+import { version as appVersion } from "../package.json";
+import BackupSettings from "./BackupSettings";
+import {
+  decodeBackup,
+  encodeBackup,
+  type FolderIconName,
+  type Library,
+  type Note,
+  type NoteFolder,
+} from "./backup";
 
 /* LUCIDE ICONS */
 import { 
@@ -17,6 +27,8 @@ import {
         Folders,
         Check,
         MoreHorizontal,
+        Search,
+        ListChecks,
        } from "lucide-react";
 
 /* FOLDER ICONS */
@@ -37,7 +49,8 @@ import {
 import "./App.css";
 import { restrictToVerticalAxis } from "@dnd-kit/modifiers";
 
-import { useEditor, EditorContent } from "@tiptap/react";
+import { useEditor, useEditorState, EditorContent } from "@tiptap/react";
+import { TaskItem, TaskList } from "@tiptap/extension-list";
 import StarterKit from "@tiptap/starter-kit";
 import Underline from "@tiptap/extension-underline";
 import Placeholder from "@tiptap/extension-placeholder";
@@ -65,38 +78,7 @@ import {
 import { CSS } from "@dnd-kit/utilities";
 import { createPortal } from "react-dom";  
 
-type Note = {
-  id: number;
-  title: string;
-  content: string;
-  pinned: boolean;
-  starred: boolean;
-  deletedAt: number | null;
-  order: number;
-  updatedAt: number;
-  folderIds: number[];
-};
-
-type FolderIconName =
-  | "folder"
-  | "briefcase"
-  | "graduation"
-  | "lightbulb"
-  | "tasks"
-  | "calendar"
-  | "book"
-  | "code"
-  | "heart"
-  | "plane";
-
-type NoteFolder = {
-  id: number;
-  name: string;
-  icon: FolderIconName;
-  order: number;
-  noteOrder: number[];
-  pinnedNoteIds: number[];
-};
+const libraryStorageKey = "justnotes-notes";
 
 const initialNotes: Note[] = [
   {
@@ -126,8 +108,8 @@ const initialNotes: Note[] = [
       <li>
         <p>
           Personalize JustNotes with eight themes in
-          <strong>Settings</strong>. Blueberry Dark, Darling,
-          Purpleish, and Bouquet are inspired by color palettes
+          <strong>Settings</strong>. Blueberry Dark and Purpleish
+          are inspired by color palettes
           from <strong>monkeytype.com</strong>.
         </p>
       </li>
@@ -149,45 +131,45 @@ const initialNotes: Note[] = [
   },
 ];
 
-function loadNotes(): Note[] {
-  const savedNotes = localStorage.getItem("justnotes-notes");
-
-  if (!savedNotes) {
-    return initialNotes;
-  }
-
+function loadLibrary(): Library {
   try {
-    const parsedNotes: Note[] = JSON.parse(savedNotes);
+    const savedNotes = localStorage.getItem(libraryStorageKey);
+    if (!savedNotes) {
+      return { notes: initialNotes, folders: loadLegacyFolders() };
+    }
 
-    return parsedNotes.map((note, index) => ({
-      ...note,
-      order: note.order ?? index,
-      starred: note.starred ?? false,
-      folderIds: note.folderIds ?? [],
-      updatedAt: note.updatedAt ?? Date.now(),
-    }));
-  } catch (error) {
-    return initialNotes;
+    // Older versions saved the notes array and the folders under separate keys.
+    if (!savedNotes.trimStart().startsWith("[")) {
+      return decodeBackup(savedNotes);
+    }
+
+    const parsedNotes: Note[] = JSON.parse(savedNotes);
+    return {
+      notes: parsedNotes.map((note, index) => ({
+        ...note,
+        order: note.order ?? index,
+        pinned: note.pinned ?? false,
+        starred: note.starred ?? false,
+        deletedAt: note.deletedAt ?? null,
+        folderIds: note.folderIds ?? [],
+        updatedAt: note.updatedAt ?? Date.now(),
+      })),
+      folders: loadLegacyFolders(),
+    };
+  } catch {
+    return { notes: initialNotes, folders: loadLegacyFolders() };
   }
 }
 
-function loadFolders(): NoteFolder[] {
-  const savedFolders = localStorage.getItem("justnotes-folders");
-
-  if (!savedFolders) {
-    return [];
-  }
-
+function loadLegacyFolders(): NoteFolder[] {
   try {
-    const parsedFolders: NoteFolder[] =
-    JSON.parse(savedFolders);
-
-  return parsedFolders.map((folder) => ({
-    ...folder,
-    noteOrder: folder.noteOrder ?? [],
-    pinnedNoteIds: folder.pinnedNoteIds ?? [],
-  }));
-
+    const savedFolders = localStorage.getItem("justnotes-folders");
+    const parsedFolders: NoteFolder[] = savedFolders ? JSON.parse(savedFolders) : [];
+    return parsedFolders.map((folder) => ({
+      ...folder,
+      noteOrder: folder.noteOrder ?? [],
+      pinnedNoteIds: folder.pinnedNoteIds ?? [],
+    }));
   } catch {
     return [];
   }
@@ -195,7 +177,10 @@ function loadFolders(): NoteFolder[] {
 
 function getPlainText(html: string): string {
   const element = document.createElement("div");
-  element.innerHTML = html;
+  element.innerHTML = html.replace(
+    /<\/(?:p|div|li|h[1-6]|blockquote|pre)>|<br\s*\/?>/gi,
+    "$& ",
+  );
 
   return element.textContent || element.innerText || "";
 }
@@ -235,9 +220,9 @@ type Theme =
   | "mocha"
   | "nord"
   | "blueberry-dark"
-  | "darling"
+  | "paper"
   | "purpleish"
-  | "bouquet";
+  | "deep-sea";
 
 type UpdateStatus =
   | "idle"
@@ -252,6 +237,8 @@ function SortableNote({
   selectedNoteId,
   filter,
   isPinned,
+  canReorder,
+  bulkChecked,
   onSelect,
   onTogglePinned,
 }: {
@@ -259,6 +246,8 @@ function SortableNote({
   selectedNoteId: number;
   filter: Filter;
   isPinned: boolean;
+  canReorder: boolean;
+  bulkChecked?: boolean;
   onSelect: (id: number) => void;
   onTogglePinned: (id: number) => void;
 }) {
@@ -268,7 +257,7 @@ function SortableNote({
     setNodeRef,
     transform,
     transition,
-  } = useSortable({ id: note.id });
+  } = useSortable({ id: note.id, disabled: !canReorder });
 
   const style = {
     transform: CSS.Transform.toString(transform),
@@ -282,11 +271,21 @@ function SortableNote({
       ref={setNodeRef}
       style={style}
       className={`note-card-wrapper ${
-        note.id === selectedNoteId ? "active" : ""
+        (bulkChecked ?? (note.id === selectedNoteId)) ? "active" : ""
       }`}
     >
+      {bulkChecked !== undefined && (
+        <input
+          className="note-selection-checkbox"
+          type="checkbox"
+          aria-label={`Select ${note.title || "Untitled"}`}
+          checked={bulkChecked}
+          onChange={() => onSelect(note.id)}
+        />
+      )}
       <button
         className="drag-handle"
+        hidden={!canReorder}
         {...attributes}
         {...listeners}
       >
@@ -309,7 +308,7 @@ function SortableNote({
         </span>
       </button>
 
-      {filter !== "trash" && (
+      {filter !== "trash" && bulkChecked === undefined && (
         <button
           className={`pin-button ${
             isPinned ? "pinned" : ""
@@ -328,16 +327,23 @@ function SortableNote({
 }
 
 function App() {
-  const [notes, setNotes] = useState<Note[]>(loadNotes);
-  const [folders, setFolders] = useState<NoteFolder[]>(loadFolders);
-  const [selectedNoteId, setSelectedNoteId] = useState<number>(1);
+  const [initialLibrary] = useState(loadLibrary);
+  const savedLibrary = useRef(initialLibrary);
+  const [notes, setNotes] = useState(initialLibrary.notes);
+  const [folders, setFolders] = useState(initialLibrary.folders);
+  const [selectedNoteId, setSelectedNoteId] = useState(
+    () => initialLibrary.notes.find((note) => note.deletedAt === null)?.id ?? 0,
+  );
 
   const [filter, setFilter] = useState<Filter>("all");
   const [selectedFolderId, setSelectedFolderId] = useState<number | null>(null);
+  const [noteSearch, setNoteSearch] = useState("");
+  const noteSearchInput = useRef<HTMLInputElement>(null);
+  const [bulkSelection, setBulkSelection] = useState<Set<number> | null>(null);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
-  const [saveStatus, setSaveStatus] = useState< "idle" | "saving" | "saved" > ("idle") 
+  const [saveStatus, setSaveStatus] = useState<"idle" | "saving" | "saved" | "error">("idle");
 
   const [isFolderModalOpen, setIsFolderModalOpen] = useState(false);
   
@@ -409,8 +415,10 @@ function App() {
 
   const editor = useEditor({
     extensions: [
-      StarterKit,
+      StarterKit.configure({ underline: false }),
       Underline,
+      TaskList,
+      TaskItem,
       Placeholder.configure({
         placeholder: "What's on your mind today?",
       }),
@@ -423,29 +431,26 @@ function App() {
 
       updateSelectedNote("content", editor.getHTML());
     },
+  }, [selectedNoteId]);
+
+  const isChecklistActive = useEditorState({
+    editor,
+    selector: ({ editor }) => editor?.isActive("taskList") ?? false,
   });
-
-  useEffect(() => {
-    if (!editor || !selectedNote) {
-      return;
-    }
-
-    if (editor.getHTML() !== selectedNote.content) {
-      editor.commands.setContent(selectedNote.content || "");
-    }
-  }, [selectedNoteId, editor]);
 
   const [theme, setTheme] = useState<Theme>(() => {
     const savedTheme = localStorage.getItem("justnotes-theme");
+    if (savedTheme === "bouquet") return "deep-sea";
+    if (savedTheme === "darling") return "paper";
     
     if (
       savedTheme === "light" ||
       savedTheme === "mocha" ||
       savedTheme === "nord" ||
       savedTheme === "blueberry-dark" ||
-      savedTheme === "darling" ||
+      savedTheme === "paper" ||
       savedTheme === "purpleish" ||
-      savedTheme === "bouquet"
+      savedTheme === "deep-sea"
     ) {
       return savedTheme;
     }
@@ -499,11 +504,22 @@ function App() {
   }, [confirmPermanentDelete]);
 
   useEffect(() => {
-    localStorage.setItem(
-      "justnotes-notes",
-      JSON.stringify(notes)
-    );
+    if (notes === savedLibrary.current.notes && folders === savedLibrary.current.folders) {
+      return;
+    }
+    const library = { notes, folders };
+    try {
+      localStorage.setItem(libraryStorageKey, encodeBackup(library));
+      savedLibrary.current = library;
+    } catch {
+      setSaveStatus("error");
+      return;
+    }
 
+    if (saveStatus === "error") {
+      setSaveStatus("saved");
+      return;
+    }
     if (saveStatus !== "saving") {
       return;
     }
@@ -515,14 +531,7 @@ function App() {
     return () => {
       window.clearTimeout(savedTimeout);
     };
-  }, [notes]);
-
-  useEffect(() => {
-    localStorage.setItem(
-      "justnotes-folders",
-      JSON.stringify(folders)
-    );
-  }, [folders]);
+  }, [notes, folders]);
 
   useEffect(() => {
     setIsFolderPickerOpen(false);
@@ -719,6 +728,28 @@ function App() {
     };
   }, [notes]);
 
+  useEffect(() => {
+    function focusNoteSearch(event: KeyboardEvent) {
+      const input = noteSearchInput.current;
+      if (
+        input &&
+        (event.ctrlKey || event.metaKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        (event.code === "KeyF" || event.key.toLowerCase() === "f") &&
+        !document.querySelector('[aria-modal="true"]')
+      ) {
+        event.preventDefault();
+        input.focus();
+        input.select();
+      }
+    }
+
+    window.addEventListener("keydown", focusNoteSearch);
+    return () => window.removeEventListener("keydown", focusNoteSearch);
+  }, []);
+
+  const searchQuery = noteSearch.trim().toLowerCase().replace(/\s+/g, " ");
   const visibleNotes = (
     filter === "trash"
       ? notes.filter((note) => note.deletedAt !== null)
@@ -766,7 +797,57 @@ function App() {
     return a.order - b.order;
   });
 
+  const displayedNotes = searchQuery
+    ? visibleNotes.filter((note) => {
+        const title = (note.title || "Untitled").toLowerCase().replace(/\s+/g, " ");
+        const text = getPlainText(note.content).toLowerCase().replace(/\s+/g, " ");
+        return title.includes(searchQuery) || text.includes(searchQuery);
+      })
+    : visibleNotes;
+
+  const selectedForBulk = visibleNotes.filter((note) => bulkSelection?.has(note.id));
+  const allDisplayedSelected = displayedNotes.length > 0 &&
+    displayedNotes.every((note) => bulkSelection?.has(note.id));
+
+  useEffect(() => {
+    setBulkSelection(null);
+  }, [filter, selectedFolderId]);
+
+  function toggleNoteSelection(id: number) {
+    setBulkSelection((current) => {
+      const next = new Set(current);
+      if (!next.delete(id)) next.add(id);
+      return next;
+    });
+  }
+
+  function toggleDisplayedSelection() {
+    setBulkSelection((current) => {
+      const next = new Set(current);
+      for (const note of displayedNotes) {
+        if (allDisplayedSelected) {
+          next.delete(note.id);
+        } else {
+          next.add(note.id);
+        }
+      }
+      return next;
+    });
+  }
+
+  function restoreLibrary(backup: Library) {
+    localStorage.setItem(libraryStorageKey, encodeBackup(backup));
+    savedLibrary.current = backup;
+    setNotes(backup.notes);
+    setFolders(backup.folders);
+    setSelectedNoteId(0);
+    setSelectedFolderId(null);
+    setNoteSearch("");
+    setSaveStatus("idle");
+  }
+
   function changeFilter(newFilter: Filter) {
+    setNoteSearch("");
     setSelectedFolderId(null);
     setFilter(newFilter);
 
@@ -797,6 +878,7 @@ function App() {
 
     setSelectedFolderId(folderId);
     setFilter("folder");
+    setNoteSearch("");
 
     const folderNotes = notes
       .filter(
@@ -908,6 +990,7 @@ function App() {
   setSelectedFolderId(newFolder.id);
   setSelectedNoteId(0);
   setFilter("folder");
+  setNoteSearch("");
   closeFolderModal();
 }
     const folderIcons = {
@@ -968,6 +1051,7 @@ function App() {
       ) {
         setFilter("all");
         setSelectedFolderId(null);
+        setNoteSearch("");
       }
 
       setPendingDeleteFolderId(null);
@@ -992,7 +1076,7 @@ function App() {
   function handleDragEnd(event: any) {
     const { active, over } = event;
 
-    if (!over || active.id === over.id) {
+    if (searchQuery || bulkSelection || !over || active.id === over.id) {
       return;
     }
 
@@ -1084,6 +1168,8 @@ function App() {
 
 
   function createNote() {
+    setNoteSearch("");
+    setBulkSelection(null);
     const targetFolderId =
       filter === "folder" ? selectedFolderId : null;
 
@@ -1129,20 +1215,23 @@ function App() {
     setSelectedNoteId(newNote.id);
   }
 
-  function moveToTrash(id: number) {
+  function changeNotesTrashStatus(ids: Set<number>, deletedAt: number | null) {
     setNotes((currentNotes) =>
       currentNotes.map((note) =>
-        note.id === id
+        ids.has(note.id)
           ? {
               ...note,
-              deletedAt: Date.now(),
+              deletedAt,
               pinned: false,
               starred: false,
             }
           : note
       )
     );
+  }
 
+  function moveToTrash(id: number) {
+    changeNotesTrashStatus(new Set([id]), Date.now());
     const nextNote = notes.find(
       (note) =>
         note.id !== id &&
@@ -1153,20 +1242,21 @@ function App() {
   }
 
   function restoreNote(id: number) {
-    setNotes((currentNotes) =>
-      currentNotes.map((note) =>
-        note.id === id
-          ? {
-              ...note,
-              deletedAt: null,
-              pinned: false,
-              starred: false,
-            }
-          : note
-      )
-    );
-
+    changeNotesTrashStatus(new Set([id]), null);
     setFilter("all");
+    setNoteSearch("");
+  }
+
+  function changeBulkTrashStatus() {
+    const ids = new Set(selectedForBulk.map((note) => note.id));
+    if (!ids.size) return;
+
+    changeNotesTrashStatus(ids, filter === "trash" ? null : Date.now());
+    if (ids.has(selectedNoteId)) {
+      const nextNote = visibleNotes.find((note) => !ids.has(note.id));
+      setSelectedNoteId(nextNote?.id ?? 0);
+    }
+    setBulkSelection(null);
   }
 
   function permanentlyRemoveNote(id:number) {
@@ -1286,17 +1376,30 @@ function togglePinned(id: number) {
     }
 
     const isInFolder = note.folderIds.includes(folderId);
+    changeFolderMembership(new Set([noteId]), folderId, isInFolder);
 
+    if (
+      isInFolder &&
+      filter === "folder" &&
+      selectedFolderId === folderId
+    ) {
+      const nextNote = visibleNotes.find((currentNote) => currentNote.id !== noteId);
+      setSelectedNoteId(nextNote?.id ?? 0);
+      setIsFolderPickerOpen(false);
+    }
+  }
+
+  function changeFolderMembership(ids: Set<number>, folderId: number, remove: boolean) {
     setNotes((currentNotes) =>
       currentNotes.map((currentNote) =>
-        currentNote.id === noteId
+        ids.has(currentNote.id)
           ? {
               ...currentNote,
-              folderIds: isInFolder
+              folderIds: remove
                 ? currentNote.folderIds.filter(
                     (id) => id !== folderId
                   )
-                : [...currentNote.folderIds, folderId],
+                : [...new Set([...currentNote.folderIds, folderId])],
             }
           : currentNote
       )
@@ -1310,37 +1413,24 @@ function togglePinned(id: number) {
 
         return {
           ...folder,
-          noteOrder: isInFolder
-            ? folder.noteOrder.filter(
-                (id) => id !== noteId
-              )
-            : [
-                noteId,
-                ...folder.noteOrder.filter(
-                  (id) => id !== noteId
-                ),
-              ],
-          pinnedNoteIds: isInFolder
-            ? folder.pinnedNoteIds.filter(
-                (id) => id !== noteId
-              )
+          noteOrder: remove
+            ? folder.noteOrder.filter((id) => !ids.has(id))
+            : [...new Set([...ids, ...folder.noteOrder])],
+          pinnedNoteIds: remove
+            ? folder.pinnedNoteIds.filter((id) => !ids.has(id))
             : folder.pinnedNoteIds,
         };
       })
     );
 
-    if (
-      isInFolder &&
-      filter === "folder" &&
-      selectedFolderId === folderId
-    ) {
-      const nextNote = visibleNotes.find(
-        (currentNote) => currentNote.id !== noteId
-      );
+  }
 
-      setSelectedNoteId(nextNote?.id ?? 0);
-      setIsFolderPickerOpen(false);
-    }
+  function addBulkToFolder(folderId: number) {
+    const ids = new Set(
+      selectedForBulk.filter((note) => !note.folderIds.includes(folderId)).map((note) => note.id),
+    );
+    if (ids.size) changeFolderMembership(ids, folderId, false);
+    setBulkSelection(null);
   }
 
   const updateButtonText =
@@ -1663,11 +1753,11 @@ function togglePinned(id: number) {
                 </button>
 
                 <button
-                  className={`theme-option bouquet${
-                    theme === "bouquet" ? " active" : ""
+                  className={`theme-option deep-sea${
+                    theme === "deep-sea" ? " active" : ""
                   }`}
-                  onClick={() => setTheme("bouquet")}
-                  aria-pressed={theme === "bouquet"}
+                  onClick={() => setTheme("deep-sea")}
+                  aria-pressed={theme === "deep-sea"}
                 >
                   <span className="theme-option-colors">
                     <span></span>
@@ -1676,16 +1766,16 @@ function togglePinned(id: number) {
                   </span>
 
                   <span className="theme-option-name">
-                    Bouquet
+                    Deep Sea
                   </span>
                 </button>
 
                 <button
-                  className={`theme-option darling${
-                    theme === "darling" ? " active" : ""
+                  className={`theme-option paper${
+                    theme === "paper" ? " active" : ""
                   }`}
-                  onClick={() => setTheme("darling")}
-                  aria-pressed={theme === "darling"}
+                  onClick={() => setTheme("paper")}
+                  aria-pressed={theme === "paper"}
                 >
                   <span className="theme-option-colors">
                     <span></span>
@@ -1694,7 +1784,7 @@ function togglePinned(id: number) {
                   </span>
 
                   <span className="theme-option-name">
-                    Darling
+                    Paper
                   </span>
                 </button>
               </div>
@@ -1725,6 +1815,7 @@ function togglePinned(id: number) {
                 </button>
               </div>
             </div>
+            <BackupSettings library={{ notes, folders }} onRestore={restoreLibrary} />
             <div className="settings-group settings-about">
               <h2>About</h2>
 
@@ -1741,7 +1832,7 @@ function togglePinned(id: number) {
                           ? "Latest version is already installed!"
                           : updateStatus === "error"
                             ? "Couldn't check for updates :("
-                            : "Version 0.2.0"}
+                            : `Version ${appVersion}`}
                   </span>
                 </div>
 
@@ -1764,6 +1855,7 @@ function togglePinned(id: number) {
         <>
 
       <section className="notes-list">
+        <div className="notes-list-heading">
         <h2>
           {filter === "all"
             ? "Notes"
@@ -1773,22 +1865,103 @@ function togglePinned(id: number) {
                 ? "Trash"
                   :selectedFolder?.name ?? "Folder"}
         </h2>
+          <button
+            type="button"
+            className="notes-bulk-control"
+            disabled={!bulkSelection && visibleNotes.length === 0}
+            onClick={() => setBulkSelection(bulkSelection ? null : new Set())}
+          >
+            {bulkSelection ? "Done" : "Select"}
+          </button>
+        </div>
+        <div className="notes-search">
+          <Search size={16} aria-hidden="true" />
+          <input
+            ref={noteSearchInput}
+            type="search"
+            aria-label="Search notes"
+            placeholder="Search notes"
+            value={noteSearch}
+            onChange={(event) => setNoteSearch(event.currentTarget.value)}
+            onKeyDown={(event) => {
+              if (event.key === "Escape" && noteSearch) {
+                event.preventDefault();
+                event.stopPropagation();
+                setNoteSearch("");
+              }
+            }}
+          />
+        </div>
+        {bulkSelection && (
+          <div className="notes-bulk-actions">
+            <div className="notes-bulk-row">
+              <span role="status">{selectedForBulk.length} selected</span>
+              <button
+                type="button"
+                className="notes-bulk-control"
+                disabled={!displayedNotes.length}
+                onClick={toggleDisplayedSelection}
+              >
+                {allDisplayedSelected ? "Clear shown" : "Select shown"}
+              </button>
+            </div>
+            {filter !== "trash" && folders.length > 0 && (
+              <form
+                className="notes-bulk-row"
+                onSubmit={(event) => {
+                  event.preventDefault();
+                  const folderId = Number(new FormData(event.currentTarget).get("folderId"));
+                  if (folders.some((folder) => folder.id === folderId)) {
+                    addBulkToFolder(folderId);
+                  }
+                }}
+              >
+                <select
+                  className="notes-bulk-control"
+                  aria-label="Destination folder"
+                  name="folderId"
+                  defaultValue=""
+                  disabled={!selectedForBulk.length}
+                  required
+                >
+                  <option value="" disabled>Add to folder…</option>
+                  {[...folders].sort((a, b) => a.order - b.order).map((folder) => (
+                    <option key={folder.id} value={folder.id}>{folder.name}</option>
+                  ))}
+                </select>
+                <button type="submit" className="notes-bulk-control" disabled={!selectedForBulk.length}>
+                  Add
+                </button>
+              </form>
+            )}
+            <button
+              type="button"
+              className="notes-bulk-control"
+              disabled={!selectedForBulk.length}
+              onClick={changeBulkTrashStatus}
+            >
+              {filter === "trash" ? "Restore selected" : "Move selected to Trash"}
+            </button>
+          </div>
+        )}
     <DndContext
       collisionDetection={closestCenter}
       onDragEnd={handleDragEnd}
       modifiers={[restrictToVerticalAxis]}
     >
       <SortableContext
-        items={visibleNotes.map((note) => note.id)}
+        items={displayedNotes.map((note) => note.id)}
         strategy={verticalListSortingStrategy}
       >
-        {visibleNotes.length > 0 ? (
-          visibleNotes.map((note) => (
+        {displayedNotes.length > 0 ? (
+          displayedNotes.map((note) => (
             <SortableNote
               key={note.id}
               note={note}
               selectedNoteId={selectedNoteId}
               filter={filter}
+              canReorder={!searchQuery && !bulkSelection}
+              bulkChecked={bulkSelection?.has(note.id)}
               isPinned={
                 filter === "folder" && selectedFolder
                   ? selectedFolder.pinnedNoteIds?.includes(
@@ -1796,17 +1969,19 @@ function togglePinned(id: number) {
                   ) ?? false
                 : note.pinned
               }
-              onSelect={setSelectedNoteId}
+              onSelect={bulkSelection ? toggleNoteSelection : setSelectedNoteId}
               onTogglePinned={togglePinned}
             />
           ))
         ) : (
-          <p className="empty-message">
-            {filter === "trash"
-              ? "Trash is empty"
-              : filter === "starred"
-                ? "No starred notes"
-                : "No notes"}
+          <p className="empty-message" role="status">
+            {searchQuery
+              ? "No matching notes"
+              : filter === "trash"
+                ? "Trash is empty"
+                : filter === "starred"
+                  ? "No starred notes"
+                  : "No notes"}
           </p>
         )}
       </SortableContext>
@@ -1825,7 +2000,9 @@ function togglePinned(id: number) {
                 <span>
                   {saveStatus === "saving"
                     ? "Saving..."
-                    : "Saved locally"}
+                    : saveStatus === "error"
+                      ? "Could not save locally"
+                      : "Saved locally"}
                 </span>
 
                 <FileText size={14} strokeWidth={1.8 } />
@@ -1862,6 +2039,19 @@ function togglePinned(id: number) {
                 </>
               ) : (
                 <>
+                  {editor && (
+                    <button
+                      type="button"
+                      className="editor-action-button checklist-button"
+                      aria-label="Checklist"
+                      aria-pressed={isChecklistActive ?? false}
+                      title="Checklist"
+                      onMouseDown={(event) => event.preventDefault()}
+                      onClick={() => editor.chain().focus().toggleTaskList().run()}
+                    >
+                      <ListChecks size={18} strokeWidth={1.8} />
+                    </button>
+                  )}
                   <div
                     className="folder-picker-wrapper"
                     ref={folderPickerRef}
@@ -2108,6 +2298,7 @@ function togglePinned(id: number) {
           onClick={closeFolderModal}
         >
           <form
+            autoComplete="off"
             className={`folder-modal ${
               isFolderModalClosing ? "closing" : ""
             }`}
@@ -2140,6 +2331,7 @@ function togglePinned(id: number) {
 
               <input
                 id="folder-name"
+                autoComplete="off"
                 value={folderName}
                 maxLength={30}
                 autoFocus

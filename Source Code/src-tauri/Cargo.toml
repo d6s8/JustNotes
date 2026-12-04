@@ -1,6 +1,6 @@
 [package]
 name = "justnotes"
-version = "0.2.0"
+version = "0.3.0"
 description = "Simple GUI for daily notes."
 authors = ["Misa"]
 edition = "2021"
